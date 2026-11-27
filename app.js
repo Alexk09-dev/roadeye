@@ -19,6 +19,7 @@
     points: "roadeye.points.v1",
     settings: "roadeye.settings.v1",
     pin: "roadeye.pin.v1",
+    intro: "roadeye.intro.v1",
   };
   const DEFAULTS = { sound: true, vibrate: true, aheadOnly: true, wake: true };
 
@@ -545,7 +546,7 @@
   function renderThreatList() {
     const list = $("#threatList");
     if (!state.detected.length) {
-      list.innerHTML = '<li class="threat-empty">No threats detected around you.</li>';
+      list.innerHTML = '<li class="threat-empty">Scanning — nothing within 150 m.</li>';
       return;
     }
     list.innerHTML = state.detected
@@ -1055,6 +1056,7 @@
     if (e.key === "Escape") {
       $("#pinModal").hidden = true;
       $("#threatModal").hidden = true;
+      if (!introEl.hidden) dismissIntro();
     }
   });
 
@@ -1087,6 +1089,61 @@
       setTimeout(() => el.remove(), 320);
     }, 3600);
   }
+
+  /* ----------------------------------------------------------------- intro */
+  const introEl = $("#intro");
+  let geoStarted = false;
+
+  function startGeoOnce() {
+    if (geoStarted) return;
+    geoStarted = true;
+    startGeo();
+    requestWake();
+  }
+
+  function onboardingToasts() {
+    setTimeout(() => toast("Tap the screen once to enable alert sounds."), 900);
+    if (state.points.length === 0) {
+      setTimeout(() => toast("Open ⚙ → PIN 1234 to add radars, police and hazards to the map."), 3200);
+    }
+  }
+
+  function hideIntro(markSeen) {
+    introEl.classList.add("hide");
+    document.body.classList.remove("intro-open");
+    if (markSeen) {
+      try {
+        localStorage.setItem(KEYS.intro, "1");
+      } catch {}
+    }
+    setTimeout(() => {
+      introEl.hidden = true;
+      introEl.classList.remove("hide");
+      resizeRadar();
+    }, 360);
+  }
+
+  function dismissIntro() {
+    hideIntro(true);
+    if (!geoStarted) {
+      startGeoOnce();
+      onboardingToasts();
+    }
+  }
+
+  function showIntro() {
+    introEl.hidden = false;
+    introEl.scrollTop = 0;
+    document.body.classList.add("intro-open");
+    introEl.classList.remove("hide");
+  }
+
+  $("#introStart").addEventListener("click", () => {
+    audio.init();
+    dismissIntro();
+  });
+
+  $("#btnInfo").addEventListener("click", showIntro);
 
   /* ------------------------------------------------------------------- PWA */
   if ("serviceWorker" in navigator && window.isSecureContext) {
@@ -1141,18 +1198,24 @@
       map.setView([c.lat, c.lng], 14);
     }
 
-    startGeo();
-    requestWake();
+    let introSeen = false;
+    try {
+      introSeen = localStorage.getItem(KEYS.intro) === "1";
+    } catch {}
+
+    if (introSeen) {
+      introEl.hidden = true;
+      startGeoOnce();
+      onboardingToasts();
+    } else {
+      introEl.hidden = false;
+      document.body.classList.add("intro-open");
+    }
 
     // Evaluate even when the GPS is momentarily quiet.
     setInterval(() => {
       if (state.pos) evaluateThreats();
     }, 900);
-
-    setTimeout(() => toast("Tap the screen once to enable alert sounds."), 900);
-    if (state.points.length === 0) {
-      setTimeout(() => toast("Open ⚙ → PIN 1234 to add radars, police and hazards to the map."), 3200);
-    }
 
     $("#pinHint").textContent = state.pin;
   }

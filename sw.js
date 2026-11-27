@@ -1,4 +1,4 @@
-const CACHE = "roadeye-v1";
+const CACHE = "roadeye-v2";
 const SHELL = [
   "./",
   "./index.html",

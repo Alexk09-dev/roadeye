@@ -23,6 +23,55 @@
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
+    <!-- Intro / landing -->
+    <section id="intro" class="intro" aria-label="About RoadEye">
+      <div class="intro-inner">
+        <span class="intro-badge">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+              <circle cx="12" cy="12" r="2.1" fill="currentColor" stroke="none" />
+              <circle cx="12" cy="12" r="6" opacity=".6" />
+              <path d="M12 1.6v3.2M12 19.2v3.2M1.6 12h3.2M19.2 12h3.2" opacity=".7" />
+            </svg>
+          </span>
+          RoadEye · driver radar
+        </span>
+
+        <h1>Know the road ahead<br /><em>150 m before you reach it.</em></h1>
+
+        <p class="intro-lede">
+          RoadEye turns your phone into a driver&rsquo;s radar: a live GPS map that watches the next
+          150 metres in your direction of travel and warns you about speed radars, laser traps,
+          police, checkpoints and hazards &mdash; each with its own sound, so you know what&rsquo;s
+          coming without looking at the screen.
+        </p>
+
+        <ul class="intro-feats">
+          <li>
+            <b aria-hidden="true">◎</b>
+            <span><strong>Forward-only radar</strong>Warns about what&rsquo;s ahead of you, not what you already passed.</span>
+          </li>
+          <li>
+            <b aria-hidden="true">♪</b>
+            <span><strong>A sound per threat</strong>Beeps for a radar, chirps for laser, a siren for police.</span>
+          </li>
+          <li>
+            <b aria-hidden="true">✎</b>
+            <span><strong>You place the points</strong>Unlock the admin panel and tap the map to add what you know.</span>
+          </li>
+          <li>
+            <b aria-hidden="true">⤓</b>
+            <span><strong>Works like an app</strong>Install to your home screen; the screen stays awake while driving.</span>
+          </li>
+        </ul>
+
+        <button id="introStart" class="btn primary big">Start driving →</button>
+        <p class="intro-foot">
+          Needs location permission. Threat points are stored only on this device.
+        </p>
+      </div>
+    </section>
+
     <div id="map" aria-label="World map"></div>
 
     <header class="topbar">
@@ -53,6 +102,7 @@
       </div>
 
       <div class="actions">
+        <button id="btnInfo" class="icon-btn" title="What is RoadEye?" aria-label="About RoadEye">ⓘ</button>
         <button id="btnSound" class="icon-btn" title="Alert sounds" aria-label="Toggle alert sounds">
           <span class="on">🔊</span><span class="off">🔇</span>
         </button>
@@ -78,7 +128,7 @@
           <span class="radar-north">150 m</span>
         </div>
         <ul id="threatList" class="threat-list">
-          <li class="threat-empty">No threats detected around you.</li>
+          <li class="threat-empty">Scanning — nothing within 150 m.</li>
         </ul>
       </div>
     </section>
