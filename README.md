@@ -4,6 +4,12 @@ A GPS map with a 150 m forward radar for drivers. Speed radars, laser traps, pol
 checkpoints and hazards ahead of you, each with its own alert sound. Plain HTML/CSS/JS,
 no build step, no backend.
 
+Above the map there is a place search and a directions panel. Search is geocoded by
+[OpenStreetMap Nominatim](https://nominatim.org/) (with Photon as a fallback) and routes
+come from the public [OSRM](https://project-osrm.org/) demo server, so the app still needs
+no API key or backend. Live traffic, traffic jams and alternate route choices are not
+included.
+
 ## Run locally
 
 ```bash
@@ -38,6 +44,6 @@ Everything uses relative paths, so it works from a repo root or a subpath.
 git add -A && git commit -m "..." && git push
 ```
 
-Bump `CACHE` in `sw.js` (e.g. `roadeye-v1` → `roadeye-v2`) whenever you change the app
+Bump `CACHE` in `sw.js` (e.g. `roadeye-v2` → `roadeye-v3`) whenever you change the app
 files, otherwise installed phones may keep serving the old cached version. Pages may take
 a minute to serve the new commit.

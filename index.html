@@ -63,6 +63,10 @@
             <b aria-hidden="true">⤓</b>
             <span><strong>Works like an app</strong>Install to your home screen; the screen stays awake while driving.</span>
           </li>
+          <li class="wide">
+            <b aria-hidden="true">➤</b>
+            <span><strong>Search &amp; directions</strong>Find any address above the map and get a route with turn-by-turn calls.</span>
+          </li>
         </ul>
 
         <button id="introStart" class="btn primary big">Start driving →</button>
@@ -110,6 +114,39 @@
         <button id="btnAdmin" class="icon-btn admin-btn" title="Admin panel" aria-label="Open admin panel">⚙</button>
       </div>
     </header>
+
+    <!-- Search + directions -->
+    <section id="searchPanel" class="search-panel" aria-label="Search and directions">
+      <form id="searchForm" class="search-form" role="search" autocomplete="off">
+        <span class="search-ico" aria-hidden="true">⌕</span>
+        <input
+          id="searchInput"
+          class="search-input"
+          type="search"
+          placeholder="Search a place or address"
+          enterkeyhint="search"
+          aria-label="Search a place or address"
+        />
+        <button type="button" id="searchClose" class="search-x" aria-label="Clear search">✕</button>
+      </form>
+      <p id="searchMsg" class="search-msg" hidden></p>
+      <ul id="searchResults" class="search-results" hidden></ul>
+      <div id="navSummary" class="nav-summary" hidden>
+        <div class="nav-top">
+          <span class="nav-to"><span class="nav-kicker">To</span><b id="navDestName"></b></span>
+          <button type="button" id="navEnd" class="nav-end">End</button>
+        </div>
+        <div class="nav-eta">
+          <div class="nav-eta-main"><b id="navTime">—</b><span id="navDist"></span></div>
+          <div class="nav-turn">
+            <span id="navGlyph" class="nav-glyph" aria-hidden="true">↑</span>
+            <span class="nav-turn-text"><b id="navInstr">Calculating route…</b><span id="navInstrDist"></span></span>
+          </div>
+        </div>
+        <button type="button" id="navStepsToggle" class="nav-steps-toggle" aria-expanded="false">Steps <span>▾</span></button>
+        <ol id="navSteps" class="nav-steps" hidden></ol>
+      </div>
+    </section>
 
     <div id="banner" class="banner" aria-live="assertive">
       <span class="banner-type" id="bannerType"></span>

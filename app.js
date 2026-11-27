@@ -420,6 +420,12 @@
     updateUserLayer();
     evaluateThreats();
     renderHud();
+    if (nav.active && nav.fromMap && nav.dest) {
+      nav.fromMap = false;
+      planRoute(nav.dest);
+    } else if (nav.active) {
+      updateNavProgress();
+    }
     setGpsStatus(`GPS ±${Math.round(c.accuracy || 0)} m`, "ok");
     if (state.admin && now - lastAdminListAt > 3000) {
       lastAdminListAt = now;
@@ -1089,6 +1095,498 @@
       setTimeout(() => el.remove(), 320);
     }, 3600);
   }
+
+  /* ---------------------------------------------------- search + directions */
+  const NOMINATIM = "https://nominatim.openstreetmap.org/search";
+  const PHOTON = "https://photon.komoot.io/api/";
+  const OSRM = "https://router.project-osrm.org/route/v1/driving";
+
+  const nav = {
+    active: false,
+    dest: null,
+    route: null,
+    marker: null,
+    results: [],
+    searchAbort: null,
+    routeAbort: null,
+    stepsOpen: false,
+  };
+
+  const routeCasing = L.polyline([], {
+    color: "#050a12",
+    weight: 12,
+    opacity: 0.9,
+    lineJoin: "round",
+    lineCap: "round",
+    interactive: false,
+  });
+  const routeLine = L.polyline([], {
+    color: "#3fb0ff",
+    weight: 6,
+    opacity: 0.95,
+    lineJoin: "round",
+    lineCap: "round",
+    interactive: false,
+  });
+
+  const destIcon = L.divIcon({
+    className: "dest-wrap",
+    html: '<div class="dest-pin"><span>⚑</span></div>',
+    iconSize: [32, 32],
+    iconAnchor: [16, 16],
+  });
+
+  const fmtDist = (m) => (m >= 1000 ? `${(m / 1000).toFixed(m >= 10000 ? 0 : 1)} km` : `${Math.round(m)} m`);
+  const fmtDur = (s) => {
+    const min = Math.round(s / 60);
+    if (min < 1) return "< 1 min";
+    if (min < 60) return `${min} min`;
+    const h = Math.floor(min / 60);
+    const rest = min % 60;
+    return rest ? `${h} h ${rest} min` : `${h} h`;
+  };
+
+  function syncPanelMetrics() {
+    const panel = $("#searchPanel");
+    if (!panel) return;
+    const extra = panel.getBoundingClientRect().height + 8;
+    document.documentElement.style.setProperty("--banner-extra", `${Math.round(extra)}px`);
+  }
+  if ("ResizeObserver" in window) new ResizeObserver(syncPanelMetrics).observe($("#searchPanel"));
+  window.addEventListener("resize", syncPanelMetrics);
+
+  function setSearchMsg(text, bad) {
+    const el = $("#searchMsg");
+    el.textContent = text || "";
+    el.hidden = !text;
+    el.classList.toggle("bad", !!bad);
+  }
+
+  function refreshPanels() {
+    const searching = !$("#searchResults").hidden || !$("#searchMsg").hidden;
+    $("#navSummary").hidden = !(nav.active && !searching);
+    syncPanelMetrics();
+  }
+
+  function formatNominatim(r) {
+    const parts = String(r.display_name || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const label = r.name || parts[0] || "Place";
+    const sub = parts.slice(1, 4).join(", ") || r.type || "Place";
+    return { label, sub, lat: Number(r.lat), lng: Number(r.lon) };
+  }
+
+  function formatPhoton(f) {
+    const p = f.properties || {};
+    const c = f.geometry?.coordinates || [];
+    const label = p.name || p.street || p.city || p.town || "Place";
+    const sub =
+      [p.street && p.street !== label ? p.street : "", p.housenumber, p.city || p.town || p.village, p.state, p.country]
+        .filter(Boolean)
+        .join(", ") || "Place";
+    return { label, sub, lat: Number(c[1]), lng: Number(c[0]) };
+  }
+
+  async function geocode(q, signal) {
+    try {
+      const url = `${NOMINATIM}?format=jsonv2&addressdetails=1&limit=6&q=${encodeURIComponent(q)}`;
+      const res = await fetch(url, { signal, headers: { Accept: "application/json" } });
+      if (!res.ok) throw new Error("nominatim");
+      const data = await res.json();
+      const list = (Array.isArray(data) ? data : [])
+        .map(formatNominatim)
+        .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng));
+      if (list.length) return list;
+    } catch (err) {
+      if (err?.name === "AbortError") throw err;
+    }
+    const res = await fetch(`${PHOTON}?limit=6&q=${encodeURIComponent(q)}`, {
+      signal,
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) throw new Error("photon");
+    const data = await res.json();
+    return (data.features || [])
+      .map(formatPhoton)
+      .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng));
+  }
+
+  async function runSearch(q) {
+    nav.searchAbort?.abort();
+    const ac = new AbortController();
+    nav.searchAbort = ac;
+    $("#searchResults").hidden = true;
+    setSearchMsg("Searching…");
+    refreshPanels();
+    try {
+      const list = await geocode(q, ac.signal);
+      renderResults(list);
+      if (!list.length) {
+        setSearchMsg("No places found. Try a more specific name.");
+        refreshPanels();
+      }
+    } catch (err) {
+      if (err?.name === "AbortError") return;
+      renderResults([]);
+      setSearchMsg("Couldn't reach the map search. Check your connection and try again.", true);
+    }
+  }
+
+  function renderResults(list) {
+    const ul = $("#searchResults");
+    nav.results = list;
+    if (!list.length) {
+      ul.hidden = true;
+      ul.innerHTML = "";
+      refreshPanels();
+      return;
+    }
+    setSearchMsg("");
+    ul.innerHTML = list
+      .map(
+        (r, i) => `<li><button type="button" class="search-result" data-i="${i}">
+          <span class="sr-pin" aria-hidden="true">📍</span>
+          <span class="sr-text"><b>${esc(r.label)}</b><span>${esc(r.sub || "")}</span></span>
+        </button></li>`
+      )
+      .join("");
+    ul.hidden = false;
+    ul.querySelectorAll("[data-i]").forEach((btn) =>
+      btn.addEventListener("click", () => pickPlace(nav.results[Number(btn.dataset.i)]))
+    );
+    refreshPanels();
+  }
+
+  let searchTimer = 0;
+  $("#searchInput").addEventListener("input", (e) => {
+    const q = e.target.value.trim();
+    clearTimeout(searchTimer);
+    if (q.length < 3) {
+      nav.searchAbort?.abort();
+      renderResults([]);
+      setSearchMsg("");
+      refreshPanels();
+      return;
+    }
+    setSearchMsg("Searching…");
+    searchTimer = setTimeout(() => runSearch(q), 450);
+  });
+  $("#searchInput").addEventListener("focus", () => {
+    if (nav.results.length) {
+      $("#searchResults").hidden = false;
+      refreshPanels();
+    }
+  });
+  $("#searchForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    clearTimeout(searchTimer);
+    const q = $("#searchInput").value.trim();
+    if (q.length >= 3) runSearch(q);
+  });
+  $("#searchClose").addEventListener("click", () => {
+    clearTimeout(searchTimer);
+    nav.searchAbort?.abort();
+    $("#searchInput").value = "";
+    renderResults([]);
+    setSearchMsg("");
+    refreshPanels();
+  });
+
+  function showDestMarker(place) {
+    if (!nav.marker) {
+      nav.marker = L.marker([place.lat, place.lng], {
+        icon: destIcon,
+        zIndexOffset: 800,
+        title: place.label,
+      }).addTo(map);
+    } else {
+      nav.marker.setLatLng([place.lat, place.lng]).addTo(map);
+    }
+  }
+
+  async function pickPlace(place) {
+    if (!place) return;
+    setSearchMsg("");
+    $("#searchResults").hidden = true;
+    $("#searchInput").value = place.label;
+    $("#searchInput").blur();
+    nav.dest = place;
+    showDestMarker(place);
+    refreshPanels();
+    await planRoute(place);
+  }
+
+  async function planRoute(place) {
+    const from = state.pos || (() => {
+      const c = map.getCenter();
+      return { lat: c.lat, lng: c.lng };
+    })();
+    if (!state.pos) toast("No GPS fix yet — using the map view as your start point.");
+
+    nav.routeAbort?.abort();
+    const ac = new AbortController();
+    nav.routeAbort = ac;
+    nav.active = true;
+    nav.fromMap = !state.pos; // replan from the real position once GPS arrives
+
+    $("#navDestName").textContent = place.label;
+    $("#navTime").textContent = "…";
+    $("#navDist").textContent = "calculating";
+    $("#navGlyph").textContent = "↑";
+    $("#navInstr").textContent = "Finding the best route…";
+    $("#navInstrDist").textContent = "";
+    $("#navSteps").hidden = true;
+    $("#navSteps").innerHTML = "";
+    nav.stepsOpen = false;
+    $("#navStepsToggle").setAttribute("aria-expanded", "false");
+    $("#navStepsToggle").innerHTML = "Steps <span>▾</span>";
+    refreshPanels();
+
+    try {
+      const url = `${OSRM}/${from.lng.toFixed(6)},${from.lat.toFixed(6)};${place.lng.toFixed(6)},${place.lat.toFixed(6)}?overview=full&geometries=geojson&steps=true`;
+      const res = await fetch(url, { signal: ac.signal });
+      if (!res.ok) throw new Error("route request failed");
+      const data = await res.json();
+      if (data.code !== "Ok" || !data.routes?.length) throw new Error(data.message || "no route");
+      applyRoute(data.routes[0], place);
+    } catch (err) {
+      if (err?.name === "AbortError") return;
+      $("#navTime").textContent = "—";
+      $("#navDist").textContent = "";
+      $("#navInstr").textContent = "No route found";
+      $("#navInstrDist").textContent = "Try a place that is reachable by road.";
+      toast("Could not get directions to that place.", true);
+    }
+  }
+
+  function applyRoute(r, place) {
+    const coords = (r.geometry?.coordinates || []).map(([lng, lat]) => [lat, lng]);
+    if (coords.length < 2) throw new Error("bad geometry");
+
+    const cum = [0];
+    for (let i = 1; i < coords.length; i++) {
+      cum[i] = cum[i - 1] + haversine(
+        { lat: coords[i - 1][0], lng: coords[i - 1][1] },
+        { lat: coords[i][0], lng: coords[i][1] }
+      );
+    }
+
+    const steps = (r.legs?.[0]?.steps || []).map((s) => {
+      const loc = s.maneuver?.location;
+      let idx = 0;
+      if (loc) {
+        let best = Infinity;
+        for (let i = 0; i < coords.length; i++) {
+          const d = (coords[i][0] - loc[1]) ** 2 + (coords[i][1] - loc[0]) ** 2;
+          if (d < best) {
+            best = d;
+            idx = i;
+          }
+        }
+      }
+      const name = String(s.name || "").trim();
+      return {
+        cum: cum[idx],
+        dist: Number(s.distance) || 0,
+        name,
+        glyph: stepGlyph(s.maneuver || {}),
+        text: stepText(s.maneuver || {}),
+      };
+    });
+
+    nav.route = {
+      coords,
+      cum,
+      steps,
+      distance: Number(r.distance) || cum[cum.length - 1],
+      duration: Number(r.duration) || 0,
+    };
+    nav.active = true;
+    nav.dest = place;
+
+    routeCasing.setLatLngs(coords).addTo(map);
+    routeLine.setLatLngs(coords).addTo(map);
+
+    renderSteps();
+    updateNavProgress();
+
+    const panelH = $("#searchPanel").getBoundingClientRect().height || 140;
+    const maxTop = Math.round(map.getSize().y * 0.45);
+    map.fitBounds(L.latLngBounds(coords), {
+      paddingTopLeft: [26, Math.min(panelH + 96, maxTop)],
+      paddingBottomRight: [26, 150],
+    });
+  }
+
+  function stepGlyph(m) {
+    const mod = m.modifier || "";
+    if (m.type === "arrive") return "⚑";
+    if (m.type === "depart") return "↑";
+    if (m.type === "roundabout" || m.type === "rotary" || m.type === "roundabout turn") return "↻";
+    if (m.type === "uturn") return "⤸";
+    if (mod.includes("sharp left")) return "↰";
+    if (mod.includes("sharp right")) return "↱";
+    if (mod.includes("slight left")) return "↖";
+    if (mod.includes("slight right")) return "↗";
+    if (mod.includes("left")) return "⬅";
+    if (mod.includes("right")) return "➡";
+    return "↑";
+  }
+
+  // Road names are shown separately in the UI, so the instruction stays name-free.
+  function stepText(m) {
+    const mod = m.modifier || "";
+    switch (m.type) {
+      case "depart":
+        return "Start driving";
+      case "arrive":
+        return "Arrive at destination";
+      case "roundabout":
+      case "rotary":
+      case "roundabout turn":
+        return `Enter the roundabout${m.exit ? ` and take exit ${m.exit}` : ""}`;
+      case "merge":
+        return `Merge ${mod || "ahead"}`;
+      case "fork":
+        return `Keep ${mod || "straight"}`;
+      case "on ramp":
+        return `Take the ramp${mod ? ` ${mod}` : ""}`;
+      case "off ramp":
+        return `Take the exit${mod ? ` ${mod}` : ""}`;
+      case "end of road":
+        return `Turn ${mod || "ahead"}`;
+      case "new name":
+        return "Continue";
+      case "continue":
+        if (mod.includes("left") || mod.includes("right")) return `Keep ${mod}`;
+        return "Continue";
+      case "notification":
+        return "Continue";
+      default:
+        return mod ? `Turn ${mod}` : "Continue straight";
+    }
+  }
+
+  function renderSteps() {
+    const ol = $("#navSteps");
+    if (!nav.route) {
+      ol.innerHTML = "";
+      return;
+    }
+    ol.innerHTML = nav.route.steps
+      .filter((s) => s.dist > 0 || s.glyph === "⚑")
+      .map(
+        (s) => `<li class="nav-step${s.glyph === "⚑" ? " arrive" : ""}">
+          <span class="ns-glyph" aria-hidden="true">${s.glyph}</span>
+          <span class="ns-text"><b>${esc(s.text)}</b>${s.name ? `<span>${esc(s.name)}</span>` : ""}</span>
+          <span class="ns-dist">${s.dist > 0 ? fmtDist(s.dist) : ""}</span>
+        </li>`
+      )
+      .join("");
+    refreshPanels();
+  }
+
+  function nearestRouteIndex() {
+    if (!nav.route || !state.pos) return -1;
+    const { coords } = nav.route;
+    let best = Infinity;
+    let bestI = -1;
+    for (let i = 0; i < coords.length; i++) {
+      const d = (coords[i][0] - state.pos.lat) ** 2 + (coords[i][1] - state.pos.lng) ** 2;
+      if (d < best) {
+        best = d;
+        bestI = i;
+      }
+    }
+    return Math.sqrt(best) * 111320 > 5000 ? -1 : bestI;
+  }
+
+  function updateNavProgress() {
+    if (!nav.active || !nav.route) return;
+    const { cum, steps, distance, duration } = nav.route;
+    const idx = nearestRouteIndex();
+    const done = idx >= 0 ? cum[idx] : 0;
+    const remaining = Math.max(0, distance - done);
+    const timeLeft = duration * (distance > 0 ? remaining / distance : 0);
+
+    $("#navTime").textContent = fmtDur(timeLeft);
+    $("#navDist").textContent = `${fmtDist(remaining)} left`;
+
+    if (remaining < 25 && nav.dest && state.pos && haversine(state.pos, nav.dest) < 40) {
+      $("#navTime").textContent = "Arrived";
+      $("#navDist").textContent = nav.dest.label;
+      $("#navGlyph").textContent = "⚑";
+      $("#navInstr").textContent = "You have arrived";
+      $("#navInstrDist").textContent = "";
+      return;
+    }
+
+    // The current step stays active for a few metres after its maneuver, so the
+    // instruction updates only when the next one is really coming up.
+    let next = null;
+    for (const s of steps) {
+      if (s.cum > done - 8) {
+        next = s;
+        break;
+      }
+    }
+    if (!next) next = steps[steps.length - 1] || null;
+    if (!next) return;
+
+    const to = Math.max(0, next.cum - done);
+    const bits = [];
+    if (to > 10) bits.push(`in ${fmtDist(to)}`);
+    if (next.name) bits.push(next.name);
+    $("#navGlyph").textContent = next.glyph;
+    $("#navInstr").textContent = next.text;
+    $("#navInstrDist").textContent = bits.join(" · ");
+  }
+
+  $("#navStepsToggle").addEventListener("click", () => {
+    nav.stepsOpen = !nav.stepsOpen;
+    $("#navSteps").hidden = !nav.stepsOpen;
+    $("#navStepsToggle").setAttribute("aria-expanded", String(nav.stepsOpen));
+    $("#navStepsToggle").innerHTML = nav.stepsOpen ? "Hide steps <span>▴</span>" : "Steps <span>▾</span>";
+    syncPanelMetrics();
+  });
+
+  function endRoute(silent) {
+    nav.routeAbort?.abort();
+    nav.active = false;
+    nav.fromMap = false;
+    nav.route = null;
+    nav.dest = null;
+    routeCasing.remove();
+    routeLine.remove();
+    if (nav.marker) {
+      nav.marker.remove();
+      nav.marker = null;
+    }
+    nav.stepsOpen = false;
+    $("#navSteps").hidden = true;
+    $("#navSteps").innerHTML = "";
+    $("#navStepsToggle").setAttribute("aria-expanded", "false");
+    $("#navStepsToggle").innerHTML = "Steps <span>▾</span>";
+    $("#searchInput").value = "";
+    setSearchMsg("");
+    $("#searchResults").hidden = true;
+    refreshPanels();
+    if (!silent) toast("Route ended.");
+  }
+
+  $("#navEnd").addEventListener("click", () => endRoute());
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (!$("#searchResults").hidden) {
+      $("#searchResults").hidden = true;
+      refreshPanels();
+    }
+    if (document.activeElement === $("#searchInput")) $("#searchInput").blur();
+  });
+
+  syncPanelMetrics();
 
   /* ----------------------------------------------------------------- intro */
   const introEl = $("#intro");
