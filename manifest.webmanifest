@@ -1,0 +1,17 @@
+{
+  "name": "RoadEye — Driver Threat Radar",
+  "short_name": "RoadEye",
+  "description": "Live GPS map with a 150 m threat radar: speed radars, laser traps, police, checkpoints and hazards ahead of you.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#070a0f",
+  "theme_color": "#070a0f",
+  "categories": ["navigation", "travel", "utilities"],
+  "icons": [
+    { "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "./icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "./icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

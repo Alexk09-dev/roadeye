@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1"
+    />
+    <meta name="theme-color" content="#070a0f" />
+    <meta
+      name="description"
+      content="RoadEye — a live GPS map with a 150 m threat radar for drivers. Speed radars, laser traps, police, checkpoints and hazards ahead, with a distinct sound for each."
+    />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="RoadEye" />
+    <title>RoadEye · Driver Threat Radar</title>
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/png" href="./icons/icon-192.png" />
+    <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+    <link rel="stylesheet" href="./vendor/leaflet/leaflet.css" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="map" aria-label="World map"></div>
+
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+            <circle cx="12" cy="12" r="2.1" fill="currentColor" stroke="none" />
+            <circle cx="12" cy="12" r="6" opacity=".6" />
+            <path d="M12 1.6v3.2M12 19.2v3.2M1.6 12h3.2M19.2 12h3.2" opacity=".7" />
+          </svg>
+        </span>
+        <div class="brand-text">
+          <strong>RoadEye</strong>
+          <span id="gpsStatus">Locating…</span>
+        </div>
+      </div>
+
+      <div class="hud" aria-live="off">
+        <div class="hud-item">
+          <b id="hudSpeed">0</b><span>km/h</span>
+        </div>
+        <div class="hud-item">
+          <b id="hudAcc">–</b><span>±&nbsp;m GPS</span>
+        </div>
+        <div class="hud-item hud-threats">
+          <b id="hudThreats">0</b><span>within 150 m</span>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button id="btnSound" class="icon-btn" title="Alert sounds" aria-label="Toggle alert sounds">
+          <span class="on">🔊</span><span class="off">🔇</span>
+        </button>
+        <button id="btnFollow" class="icon-btn" title="Follow my position" aria-label="Follow my position">🎯</button>
+        <button id="btnAdmin" class="icon-btn admin-btn" title="Admin panel" aria-label="Open admin panel">⚙</button>
+      </div>
+    </header>
+
+    <div id="banner" class="banner" aria-live="assertive">
+      <span class="banner-type" id="bannerType"></span>
+      <span class="banner-dist" id="bannerDist"></span>
+      <span class="banner-dir" id="bannerDir"></span>
+    </div>
+
+    <section id="radarCard" class="radar-card">
+      <div class="radar-head">
+        <span class="radar-title"><i class="live-dot"></i> RADAR · 150 m</span>
+        <button id="radarCollapse" class="ghost-btn" aria-label="Collapse radar">▾</button>
+      </div>
+      <div class="radar-body">
+        <div class="radar-canvas-wrap">
+          <canvas id="radarCanvas"></canvas>
+          <span class="radar-north">150 m</span>
+        </div>
+        <ul id="threatList" class="threat-list">
+          <li class="threat-empty">No threats detected around you.</li>
+        </ul>
+      </div>
+    </section>
+
+    <button id="btnInstall" class="install-btn" hidden>⤓ Install app</button>
+
+    <div id="toasts" class="toasts" aria-live="polite"></div>
+
+    <!-- Admin panel -->
+    <section id="adminPanel" class="sheet" aria-hidden="true" aria-label="Admin panel">
+      <div class="sheet-head">
+        <h2>Admin panel</h2>
+        <button id="adminClose" class="ghost-btn" aria-label="Close admin panel">✕</button>
+      </div>
+      <div class="sheet-body">
+        <div class="section">
+          <h3>Add a threat</h3>
+          <p class="hint">Pick a type, then tap anywhere on the map to drop it. Or add it at your current position.</p>
+          <div id="typeChips" class="chips"></div>
+          <div class="row">
+            <button id="btnPlace" class="btn primary">📍 Tap map to place</button>
+            <button id="btnHere" class="btn">Use my location</button>
+          </div>
+        </div>
+
+        <div class="section">
+          <h3>Threats <span id="adminCount" class="badge">0</span></h3>
+          <ul id="adminList" class="admin-list"></ul>
+          <div class="row wrap">
+            <button id="btnExport" class="btn small">Export JSON</button>
+            <button id="btnImport" class="btn small">Import JSON</button>
+            <input id="importFile" type="file" accept="application/json,.json" hidden />
+            <button id="btnDemo" class="btn small">Test points</button>
+            <button id="btnClear" class="btn small danger">Clear all</button>
+          </div>
+          <p class="hint tiny">Threats are stored on this device only. Export the JSON and import it on another phone to share the same set.</p>
+        </div>
+
+        <div class="section">
+          <h3>Alerts</h3>
+          <label class="switch"><input type="checkbox" id="setSound" /><span>Alert sounds</span></label>
+          <label class="switch"><input type="checkbox" id="setVibrate" /><span>Vibration</span></label>
+          <label class="switch"><input type="checkbox" id="setAhead" /><span>Only warn about threats ahead</span></label>
+          <label class="switch"><input type="checkbox" id="setWake" /><span>Keep screen awake while driving</span></label>
+          <div class="row wrap">
+            <button id="btnTestSound" class="btn small">Test nearest sound</button>
+            <button id="btnChangePin" class="btn small">Change PIN</button>
+          </div>
+          <p class="hint tiny">Admin PIN is <b id="pinHint">1234</b> until you change it.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- PIN gate -->
+    <div id="pinModal" class="modal" hidden>
+      <form id="pinForm" class="modal-card small">
+        <h2>Admin access</h2>
+        <p class="hint">Enter the admin PIN to add or edit threats.</p>
+        <input id="pinInput" class="input" type="password" inputmode="numeric" autocomplete="off" placeholder="PIN" />
+        <p id="pinError" class="error"></p>
+        <div class="row">
+          <button type="button" id="pinCancel" class="btn">Cancel</button>
+          <button type="submit" class="btn primary">Unlock</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Add / edit threat -->
+    <div id="threatModal" class="modal" hidden>
+      <form id="threatForm" class="modal-card">
+        <h2 id="threatModalTitle">New threat</h2>
+        <p class="hint" id="threatCoords"></p>
+        <div id="modalTypeChips" class="chips"></div>
+        <label class="field">
+          <span>Name</span>
+          <input id="threatName" class="input" type="text" maxlength="60" placeholder="e.g. Laser trap on the bridge" />
+        </label>
+        <label class="field">
+          <span>Detection radius — <b id="radiusValue">150 m</b></span>
+          <input id="threatRadius" type="range" min="50" max="600" step="10" value="150" />
+        </label>
+        <div class="row">
+          <button type="button" id="threatCancel" class="btn">Cancel</button>
+          <button type="submit" class="btn primary">Save threat</button>
+        </div>
+      </form>
+    </div>
+
+    <noscript>This app needs JavaScript and GPS access.</noscript>
+
+    <script src="./vendor/leaflet/leaflet.js"></script>
+    <script src="./app.js"></script>
+  </body>
+</html>

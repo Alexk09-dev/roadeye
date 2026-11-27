@@ -1,0 +1,1161 @@
+/* RoadEye — driver threat radar
+   Live GPS map + 150 m forward radar with distinct alert sounds. All data is local. */
+
+(() => {
+  "use strict";
+
+  /* ------------------------------------------------------------------ types */
+  const TYPES = {
+    radar: { label: "Speed radar", short: "RADAR", color: "#f5b301", glyph: "◎", radius: 150 },
+    laser: { label: "Laser / lidar", short: "LASER", color: "#ff8a00", glyph: "⌖", radius: 150 },
+    police: { label: "Police", short: "POLICE", color: "#3d8bff", glyph: "★", radius: 150 },
+    checkpoint: { label: "Checkpoint", short: "CHECKPOINT", color: "#a855f7", glyph: "⛔", radius: 150 },
+    hazard: { label: "Hazard", short: "HAZARD", color: "#ff4d4d", glyph: "⚠", radius: 120 },
+    accident: { label: "Accident", short: "ACCIDENT", color: "#ff6b2c", glyph: "✕", radius: 150 },
+  };
+
+  const RING_RADIUS = 150; // metres shown on the map + radar
+  const KEYS = {
+    points: "roadeye.points.v1",
+    settings: "roadeye.settings.v1",
+    pin: "roadeye.pin.v1",
+  };
+  const DEFAULTS = { sound: true, vibrate: true, aheadOnly: true, wake: true };
+
+  const $ = (sel) => document.querySelector(sel);
+  const esc = (s) =>
+    String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  /* ------------------------------------------------------------------ state */
+  const state = {
+    points: loadPoints(),
+    settings: loadSettings(),
+    pin: localStorage.getItem(KEYS.pin) || "1234",
+    pos: null, // {lat, lng}
+    accuracy: null,
+    speed: 0, // m/s
+    heading: null, // deg, 0 = north
+    lastFixAt: 0,
+    admin: false,
+    placing: false,
+    placeType: "radar",
+    editingId: null,
+    pendingLatLng: null,
+    modalType: "radar",
+    detected: [],
+    alerting: [],
+    primary: null,
+    mapReady: false,
+    following: true,
+    wakeLock: null,
+    installEvent: null,
+    lastCycle: 0,
+  };
+
+  function loadPoints() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(KEYS.points) || "[]");
+      if (!Array.isArray(raw)) return [];
+      return raw.filter((p) => p && TYPES[p.type] && Number.isFinite(p.lat) && Number.isFinite(p.lng)).map(normalizePoint);
+    } catch {
+      return [];
+    }
+  }
+
+  function normalizePoint(p) {
+    return {
+      id: p.id || uid(),
+      type: TYPES[p.type] ? p.type : "hazard",
+      label: String(p.label || TYPES[p.type]?.label || "Threat").slice(0, 60),
+      lat: Number(p.lat),
+      lng: Number(p.lng),
+      radius: clamp(Number(p.radius) || RING_RADIUS, 30, 1000),
+      created: p.created || Date.now(),
+    };
+  }
+
+  function loadSettings() {
+    try {
+      return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEYS.settings) || "{}") };
+    } catch {
+      return { ...DEFAULTS };
+    }
+  }
+
+  function savePoints() {
+    try {
+      localStorage.setItem(KEYS.points, JSON.stringify(state.points));
+    } catch {
+      toast("Could not save threats (storage full or blocked).", true);
+    }
+  }
+  function saveSettings() {
+    try {
+      localStorage.setItem(KEYS.settings, JSON.stringify(state.settings));
+    } catch {}
+  }
+
+  const uid = () => (crypto.randomUUID ? crypto.randomUUID() : "p" + Math.random().toString(36).slice(2) + Date.now());
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+  /* -------------------------------------------------------------- geo maths */
+  const R_EARTH = 6371008.8;
+  const rad = (d) => (d * Math.PI) / 180;
+  const deg = (r) => (r * 180) / Math.PI;
+
+  function haversine(a, b) {
+    const dLat = rad(b.lat - a.lat);
+    const dLng = rad(b.lng - a.lng);
+    const la1 = rad(a.lat);
+    const la2 = rad(b.lat);
+    const h = Math.sin(dLat / 2) ** 2 + Math.cos(la1) * Math.cos(la2) * Math.sin(dLng / 2) ** 2;
+    return 2 * R_EARTH * Math.asin(Math.min(1, Math.sqrt(h)));
+  }
+
+  function bearing(a, b) {
+    const la1 = rad(a.lat);
+    const la2 = rad(b.lat);
+    const dLng = rad(b.lng - a.lng);
+    const y = Math.sin(dLng) * Math.cos(la2);
+    const x = Math.cos(la1) * Math.sin(la2) - Math.sin(la1) * Math.cos(la2) * Math.cos(dLng);
+    return (deg(Math.atan2(y, x)) + 360) % 360;
+  }
+
+  function destination(from, dist, brg) {
+    const d = dist / R_EARTH;
+    const la1 = rad(from.lat);
+    const lo1 = rad(from.lng);
+    const b = rad(brg);
+    const la2 = Math.asin(Math.sin(la1) * Math.cos(d) + Math.cos(la1) * Math.sin(d) * Math.cos(b));
+    const lo2 = lo1 + Math.atan2(Math.sin(b) * Math.sin(d) * Math.cos(la1), Math.cos(d) - Math.sin(la1) * Math.sin(la2));
+    return { lat: deg(la2), lng: ((deg(lo2) + 540) % 360) - 180 };
+  }
+
+  const signedDelta = (a, b) => ((b - a + 540) % 360) - 180;
+  const smoothAngle = (prev, next, k) => (prev == null ? next : (prev + signedDelta(prev, next) * k + 360) % 360);
+
+  /* --------------------------------------------------------------- audio fx */
+  const audio = {
+    ctx: null,
+    init() {
+      try {
+        if (!this.ctx) {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (!AC) return;
+          this.ctx = new AC();
+        }
+        if (this.ctx.state === "suspended") this.ctx.resume().catch(() => {});
+      } catch {
+        this.ctx = null;
+      }
+    },
+    tone(freq, dur, opts = {}) {
+      if (!this.ctx) return;
+      const { type = "sine", gain = 0.14, at = 0, slideTo = null } = opts;
+      const t0 = this.ctx.currentTime + at;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(Math.max(30, freq), t0);
+      if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(30, slideTo), t0 + dur);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(Math.max(0.001, gain), t0 + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      osc.connect(g).connect(this.ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + dur + 0.03);
+    },
+    play(type, urgency = 0.5) {
+      if (!this.ctx) return;
+      try {
+        this._play(type, urgency);
+      } catch {}
+    },
+    _play(type, urgency) {
+      const g = 0.75 + 0.5 * clamp(urgency, 0, 1);
+      switch (type) {
+        case "radar":
+          this.tone(1500, 0.07, { type: "square", gain: 0.12 * g });
+          this.tone(1950, 0.07, { type: "square", gain: 0.11 * g, at: 0.11 });
+          break;
+        case "laser":
+          for (let i = 0; i < 3; i++)
+            this.tone(2400, 0.055, { type: "square", gain: 0.1 * g, at: i * 0.085, slideTo: 1700 });
+          break;
+        case "police":
+          this.tone(680, 0.4, { type: "sawtooth", gain: 0.1 * g, slideTo: 1280 });
+          this.tone(1280, 0.28, { type: "sawtooth", gain: 0.08 * g, at: 0.42, slideTo: 760 });
+          break;
+        case "checkpoint":
+          for (let i = 0; i < 3; i++) this.tone(430, 0.09, { type: "triangle", gain: 0.17 * g, at: i * 0.14 });
+          break;
+        case "accident":
+          this.tone(780, 0.16, { type: "sawtooth", gain: 0.12 * g, slideTo: 520 });
+          this.tone(780, 0.16, { type: "sawtooth", gain: 0.12 * g, at: 0.2, slideTo: 520 });
+          break;
+        case "hazard":
+        default:
+          this.tone(900, 0.09, { type: "sine", gain: 0.15 * g });
+          this.tone(705, 0.12, { type: "sine", gain: 0.15 * g, at: 0.14 });
+          break;
+      }
+    },
+  };
+
+  function vibrationFor(type, urgency) {
+    const strong = clamp(urgency, 0, 1) > 0.66;
+    switch (type) {
+      case "police":
+        return strong ? [180, 70, 180] : [120, 80, 120];
+      case "checkpoint":
+        return [70, 60, 70, 60, 70];
+      case "hazard":
+        return [90, 70, 90];
+      default:
+        return strong ? [60, 40, 60] : [45];
+    }
+  }
+
+  /* -------------------------------------------------------------------- map */
+  const map = L.map("map", { zoomControl: false, attributionControl: true, worldCopyJump: true }).setView([30, 10], 3);
+  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>',
+  }).addTo(map);
+  L.control.zoom({ position: "bottomright" }).addTo(map);
+
+  const userMarker = L.marker([0, 0], {
+    icon: L.divIcon({
+      className: "user-wrap",
+      html: '<div class="user-dot"><div class="user-arrow"></div></div>',
+      iconSize: [26, 26],
+      iconAnchor: [13, 13],
+    }),
+    zIndexOffset: 1000,
+    interactive: false,
+  });
+
+  const accuracyCircle = L.circle([0, 0], {
+    radius: 1,
+    color: "#3d8bff",
+    weight: 1,
+    opacity: 0.4,
+    fillColor: "#3d8bff",
+    fillOpacity: 0.09,
+    interactive: false,
+  });
+
+  const headingCone = L.polygon([], {
+    color: "#ffb020",
+    weight: 1,
+    opacity: 0.5,
+    fillColor: "#ffb020",
+    fillOpacity: 0.07,
+    interactive: false,
+  });
+
+  const detectRing = L.circle([0, 0], {
+    radius: RING_RADIUS,
+    color: "#ffb020",
+    weight: 1,
+    opacity: 0.28,
+    dashArray: "4 7",
+    fill: false,
+    interactive: false,
+  });
+
+  const threatLayers = new Map(); // id -> {marker, circle}
+
+  function threatIcon(type, alerting) {
+    const t = TYPES[type] || TYPES.hazard;
+    return L.divIcon({
+      className: "threat-wrap",
+      html: `<div class="threat-pin${alerting ? " alert" : ""}" style="--c:${t.color}"><span>${t.glyph}</span></div>`,
+      iconSize: [30, 30],
+      iconAnchor: [15, 15],
+    });
+  }
+
+  function syncThreatLayers() {
+    const alive = new Set();
+    for (const p of state.points) {
+      alive.add(p.id);
+      let layer = threatLayers.get(p.id);
+      if (!layer) {
+        const marker = L.marker([p.lat, p.lng], { icon: threatIcon(p.type, false) })
+          .addTo(map)
+          .on("click", () => onThreatClick(p.id));
+        const circle = L.circle([p.lat, p.lng], {
+          radius: p.radius,
+          color: TYPES[p.type].color,
+          weight: 1,
+          opacity: 0.28,
+          fillColor: TYPES[p.type].color,
+          fillOpacity: 0.05,
+          interactive: false,
+        }).addTo(map);
+        layer = { marker, circle, type: p.type, alerting: false, radius: p.radius };
+        threatLayers.set(p.id, layer);
+      }
+      layer.marker.setLatLng([p.lat, p.lng]);
+      layer.circle.setLatLng([p.lat, p.lng]).setRadius(p.radius).setStyle({ color: TYPES[p.type].color, fillColor: TYPES[p.type].color });
+      if (layer.type !== p.type) {
+        layer.type = p.type;
+        layer.marker.setIcon(threatIcon(p.type, layer.alerting));
+      }
+      if (layer.radius !== p.radius) layer.radius = p.radius;
+    }
+    for (const [id, layer] of threatLayers) {
+      if (!alive.has(id)) {
+        layer.marker.remove();
+        layer.circle.remove();
+        threatLayers.delete(id);
+      }
+    }
+    updateMarkersAlertState();
+  }
+
+  function updateMarkersAlertState() {
+    const alerting = new Set(state.alerting.map((a) => a.point.id));
+    for (const [id, layer] of threatLayers) {
+      const is = alerting.has(id);
+      if (is !== layer.alerting) {
+        layer.alerting = is;
+        layer.marker.setIcon(threatIcon(layer.type, is));
+      }
+    }
+  }
+
+  function onThreatClick(id) {
+    const p = state.points.find((x) => x.id === id);
+    if (!p) return;
+    const t = TYPES[p.type];
+    const rel = state.pos ? relTo(p) : null;
+    const distTxt = rel ? `${Math.round(rel.dist)} m${rel.ahead ? " ahead" : " nearby"}` : t.label;
+    const html = state.admin
+      ? `<div class="popup-title">${esc(p.label)}</div><div class="popup-sub">${t.label} · radius ${p.radius} m</div>
+         <div class="popup-actions"><button data-edit="${p.id}">Edit</button><button class="del" data-del="${p.id}">Delete</button></div>`
+      : `<div class="popup-title">${esc(p.label)}</div><div class="popup-sub">${t.label} · ${distTxt}</div>`;
+    const popup = L.popup({ closeButton: true, offset: [0, -12] }).setLatLng([p.lat, p.lng]).setContent(html).openOn(map);
+    if (state.admin) {
+      const el = popup.getElement();
+      el?.querySelector("[data-edit]")?.addEventListener("click", () => {
+        map.closePopup();
+        openThreatModal(p);
+      });
+      el?.querySelector("[data-del]")?.addEventListener("click", () => {
+        map.closePopup();
+        deletePoint(p.id);
+      });
+    }
+  }
+
+  map.on("click", (e) => {
+    if (!state.admin || !state.placing) return;
+    openThreatModal(null, e.latlng);
+  });
+
+  /* -------------------------------------------------------------- GPS + HUD */
+  let lastFix = null;
+
+  function startGeo() {
+    if (!("geolocation" in navigator)) {
+      setGpsStatus("No GPS support", "bad");
+      toast("This browser does not expose a GPS location.", true);
+      return;
+    }
+    if (!window.isSecureContext) {
+      setGpsStatus("Needs HTTPS", "bad");
+      toast("GPS only works on HTTPS or localhost. Deploy/open this page over HTTPS to use it on your phone.", true);
+    }
+    navigator.geolocation.watchPosition(onFix, onGeoError, {
+      enableHighAccuracy: true,
+      maximumAge: 1000,
+      timeout: 20000,
+    });
+  }
+
+  function onGeoError(err) {
+    const map_ = {
+      1: "Location permission denied. Allow location for this site, then reload.",
+      2: "GPS signal unavailable. Move outdoors and check location services.",
+      3: "GPS timed out. Still trying…",
+    };
+    setGpsStatus(err.code === 3 ? "GPS retrying…" : "No GPS", "bad");
+    if (err.code !== 3) toast(map_[err.code] || "Could not read your location.", true);
+  }
+
+  function onFix(pos) {
+    if (!state.mapReady) {
+      state.mapReady = true;
+      map.flyTo([pos.coords.latitude, pos.coords.longitude], 17, { duration: 0.8 });
+    }
+    const c = pos.coords;
+    const next = { lat: c.latitude, lng: c.longitude };
+    const now = Date.now();
+
+    if (lastFix) {
+      const moved = haversine(lastFix, next);
+      const dt = (now - state.lastFixAt) / 1000;
+      if (moved > 2 && dt > 0) {
+        const moveBrg = bearing(lastFix, next);
+        state.heading = smoothAngle(state.heading, moveBrg, 0.4);
+      }
+      if (c.speed != null && !isNaN(c.speed)) state.speed = Math.max(0, c.speed);
+      else if (dt > 0.5) state.speed = moved / dt;
+    } else if (c.speed != null && !isNaN(c.speed)) {
+      state.speed = Math.max(0, c.speed);
+    }
+    if (c.heading != null && !isNaN(c.heading) && (state.speed > 1.2 || state.heading == null)) {
+      state.heading = c.heading;
+    }
+    if (state.heading == null) state.heading = 0;
+
+    state.pos = next;
+    state.accuracy = c.accuracy;
+    state.lastFixAt = now;
+    lastFix = next;
+
+    updateUserLayer();
+    evaluateThreats();
+    renderHud();
+    setGpsStatus(`GPS ±${Math.round(c.accuracy || 0)} m`, "ok");
+    if (state.admin && now - lastAdminListAt > 3000) {
+      lastAdminListAt = now;
+      renderAdminList();
+    }
+  }
+
+  let lastAdminListAt = 0;
+
+  function setGpsStatus(text, cls) {
+    const el = $("#gpsStatus");
+    el.textContent = text;
+    el.className = cls || "";
+  }
+
+  function updateUserLayer() {
+    if (!state.pos) return;
+    const latlng = [state.pos.lat, state.pos.lng];
+    if (!map.hasLayer(userMarker)) {
+      userMarker.setLatLng(latlng).addTo(map);
+      accuracyCircle.addTo(map);
+      headingCone.addTo(map);
+      detectRing.addTo(map);
+    }
+    userMarker.setLatLng(latlng);
+    accuracyCircle.setLatLng(latlng).setRadius(Math.max(3, state.accuracy || 0));
+    detectRing.setLatLng(latlng);
+
+    const h = state.heading || 0;
+    const p1 = destination(state.pos, 90, h - 24);
+    const p2 = destination(state.pos, 90, h + 24);
+    headingCone.setLatLngs([latlng, [p1.lat, p1.lng], [p2.lat, p2.lng]]);
+
+    const arrow = userMarker.getElement()?.querySelector(".user-arrow");
+    if (arrow) arrow.style.transform = `rotate(${h}deg)`;
+
+    if (state.following) map.panTo(latlng, { animate: true, duration: 0.4, noMoveStart: true });
+  }
+
+  function renderHud() {
+    $("#hudSpeed").textContent = Math.round(state.speed * 3.6);
+    $("#hudAcc").textContent = state.accuracy ? Math.round(state.accuracy) : "–";
+    const n = state.detected.length;
+    $("#hudThreats").textContent = n;
+    $("#hudThreats").parentElement.classList.toggle("hot", n > 0 && state.alerting.length > 0);
+  }
+
+  /* ------------------------------------------------------------ threat calc */
+  function relTo(p) {
+    const base = state.pos;
+    const dist = haversine(base, p);
+    const brg = bearing(base, p);
+    const rel = signedDelta(state.heading || 0, brg);
+    const forward = dist * Math.cos(rad(rel));
+    const lateral = dist * Math.sin(rad(rel));
+    return { dist, brg, rel, forward, lateral, ahead: Math.abs(rel) <= 65, point: p };
+  }
+
+  function evaluateThreats() {
+    if (!state.pos) return;
+    const all = state.points
+      .map(relTo)
+      .filter((o) => o.dist <= o.point.radius)
+      .sort((a, b) => a.dist - b.dist);
+
+    state.detected = all;
+    const moving = state.speed * 3.6 > 8;
+    state.alerting = all.filter((o) => {
+      if (!state.settings.aheadOnly) return true;
+      if (!moving) return true; // standing still: warn about anything close
+      if (o.ahead) return true;
+      return o.dist < 45; // side/behind but very close
+    });
+    state.primary = state.alerting[0] || null;
+    updateMarkersAlertState();
+    renderBanner();
+    renderThreatList();
+    scheduleAlert();
+  }
+
+  let lastSoundAt = 0;
+  let lastSoundType = null;
+
+  function scheduleAlert() {
+    const p = state.primary;
+    if (!p) {
+      lastSoundType = null;
+      return;
+    }
+    const ratio = clamp(p.dist / Math.max(1, p.point.radius), 0, 1);
+    const interval = 280 + 1250 * Math.pow(ratio, 1.6);
+    const now = performance.now();
+    if (now - lastSoundAt < interval) return;
+    lastSoundAt = now;
+    lastSoundType = p.point.type;
+    if (state.settings.sound) {
+      audio.init();
+      audio.play(p.point.type, 1 - ratio);
+    }
+    if (state.settings.vibrate && navigator.vibrate) {
+      try {
+        navigator.vibrate(vibrationFor(p.point.type, 1 - ratio));
+      } catch {}
+    }
+  }
+
+  function renderBanner() {
+    const banner = $("#banner");
+    const p = state.primary;
+    if (!p) {
+      banner.classList.remove("show", "urgent");
+      return;
+    }
+    const t = TYPES[p.point.type];
+    const ratio = clamp(p.dist / Math.max(1, p.point.radius), 0, 1);
+    banner.style.setProperty("--bc", t.color);
+    $("#bannerType").textContent = t.short;
+    $("#bannerDist").textContent = `${Math.round(p.dist)} m`;
+    $("#bannerDir").textContent = p.ahead ? "AHEAD" : "BEHIND / SIDE";
+    banner.classList.add("show");
+    banner.classList.toggle("urgent", ratio < 0.4);
+  }
+
+  function renderThreatList() {
+    const list = $("#threatList");
+    if (!state.detected.length) {
+      list.innerHTML = '<li class="threat-empty">No threats detected around you.</li>';
+      return;
+    }
+    list.innerHTML = state.detected
+      .slice(0, 8)
+      .map((o) => {
+        const t = TYPES[o.point.type];
+        return `<li class="threat-item${o.ahead ? " ahead" : ""}" style="--c:${t.color}">
+          <span class="dot"></span>
+          <span class="name">${esc(o.point.label)}</span>
+          <span class="arrow" style="transform:rotate(${Math.round(o.rel)}deg)">▲</span>
+          <span class="dist">${Math.round(o.dist)} m</span>
+        </li>`;
+      })
+      .join("");
+  }
+
+  /* --------------------------------------------------------------- radar UI */
+  const canvas = $("#radarCanvas");
+  const ctx = canvas.getContext("2d");
+  let radarSize = 140;
+  let sweep = 0;
+  let lastDraw = 0;
+
+  function resizeRadar() {
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width) return;
+    radarSize = Math.round(rect.width);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(radarSize * dpr);
+    canvas.height = Math.round(radarSize * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function drawRadar(ts) {
+    requestAnimationFrame(drawRadar);
+    if (ts - lastDraw < 30) return;
+    lastDraw = ts;
+    if (!radarSize) resizeRadar();
+
+    const size = radarSize;
+    const cx = size / 2;
+    const cy = size / 2;
+    const R = size / 2 - 5;
+    const scale = R / RING_RADIUS;
+
+    ctx.clearRect(0, 0, size, size);
+
+    const bg = ctx.createRadialGradient(cx, cy, 0, cx, cy, R);
+    bg.addColorStop(0, "rgba(16, 33, 28, 0.96)");
+    bg.addColorStop(1, "rgba(6, 13, 12, 0.98)");
+    ctx.fillStyle = bg;
+    ctx.beginPath();
+    ctx.arc(cx, cy, R, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = "rgba(56, 211, 159, 0.16)";
+    ctx.lineWidth = 1;
+    for (let m = 50; m <= RING_RADIUS; m += 50) {
+      const r = m * scale;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.beginPath();
+    ctx.moveTo(cx - R, cy);
+    ctx.lineTo(cx + R, cy);
+    ctx.moveTo(cx, cy - R);
+    ctx.lineTo(cx, cy + R);
+    ctx.stroke();
+
+    // 60° forward cone
+    ctx.fillStyle = "rgba(255, 176, 32, 0.06)";
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.arc(cx, cy, R, -Math.PI / 2 - Math.PI / 3, -Math.PI / 2 + Math.PI / 3);
+    ctx.closePath();
+    ctx.fill();
+
+    // sweep
+    sweep = (sweep + 0.055) % (Math.PI * 2);
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, R, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.translate(cx, cy);
+    ctx.rotate(sweep);
+    const wedge = ctx.createLinearGradient(0, 0, R, 0);
+    wedge.addColorStop(0, "rgba(56, 211, 159, 0.24)");
+    wedge.addColorStop(1, "rgba(56, 211, 159, 0)");
+    ctx.fillStyle = wedge;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.arc(0, 0, R, -0.55, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = "rgba(56, 211, 159, 0.55)";
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(R, 0);
+    ctx.stroke();
+    ctx.restore();
+
+    // blips
+    const alert = new Set(state.alerting.map((a) => a.point.id));
+    for (const o of state.detected) {
+      const t = TYPES[o.point.type];
+      const x = cx + o.lateral * scale;
+      const y = cy - o.forward * scale;
+      const d = Math.hypot(x - cx, y - cy);
+      if (d > R) continue;
+      const isAlert = alert.has(o.point.id);
+      ctx.beginPath();
+      ctx.arc(x, y, isAlert ? 4.6 : 3.4, 0, Math.PI * 2);
+      ctx.fillStyle = t.color;
+      ctx.shadowColor = t.color;
+      ctx.shadowBlur = isAlert ? 11 : 6;
+      ctx.fill();
+      ctx.shadowBlur = 0;
+    }
+
+    // self marker
+    ctx.fillStyle = "#eaf4ff";
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - 6);
+    ctx.lineTo(cx - 4.5, cy + 4.5);
+    ctx.lineTo(cx + 4.5, cy + 4.5);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = "rgba(255,255,255,0.12)";
+    ctx.beginPath();
+    ctx.arc(cx, cy, R, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  requestAnimationFrame(drawRadar);
+
+  /* ------------------------------------------------------------- admin: UI */
+  function pinOk() {
+    return state.admin;
+  }
+
+  function askPin() {
+    $("#pinModal").hidden = false;
+    $("#pinError").textContent = "";
+    $("#pinInput").value = "";
+    setTimeout(() => $("#pinInput").focus(), 40);
+  }
+
+  $("#pinForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const val = $("#pinInput").value.trim();
+    if (val === state.pin) {
+      state.admin = true;
+      $("#pinModal").hidden = true;
+      updateAdminUI();
+      toast("Admin mode unlocked. Tap the map to add threats.");
+    } else {
+      $("#pinError").textContent = "Wrong PIN.";
+      $("#pinInput").select();
+    }
+  });
+  $("#pinCancel").addEventListener("click", () => ($("#pinModal").hidden = true));
+
+  $("#btnAdmin").addEventListener("click", () => {
+    audio.init();
+    if (state.admin) {
+      closeAdmin();
+      return;
+    }
+    askPin();
+  });
+  $("#adminClose").addEventListener("click", closeAdmin);
+
+  function closeAdmin() {
+    state.admin = false;
+    state.placing = false;
+    $("#adminPanel").classList.remove("open");
+    $("#adminPanel").setAttribute("aria-hidden", "true");
+    $("#btnAdmin").classList.remove("active");
+    map.getContainer().style.cursor = "";
+    updateAdminUI();
+  }
+
+  function updateAdminUI() {
+    $("#btnAdmin").classList.toggle("active", state.admin);
+    $("#adminPanel").classList.toggle("open", state.admin);
+    $("#adminPanel").setAttribute("aria-hidden", String(!state.admin));
+    $("#btnPlace").classList.toggle("active", state.placing);
+    $("#btnPlace").textContent = state.placing ? "Tap map to place… (on)" : "📍 Tap map to place";
+    map.getContainer().style.cursor = state.placing ? "crosshair" : "";
+    $("#setSound").checked = state.settings.sound;
+    $("#setVibrate").checked = state.settings.vibrate;
+    $("#setAhead").checked = state.settings.aheadOnly;
+    $("#setWake").checked = state.settings.wake;
+    $("#btnSound").classList.toggle("muted", !state.settings.sound);
+    $("#btnFollow").classList.toggle("active", state.following);
+    renderAdminList();
+    renderAdminCount();
+  }
+
+  function renderTypeChips(container, selected, onPick) {
+    container.innerHTML = Object.entries(TYPES)
+      .map(
+        ([key, t]) =>
+          `<button type="button" class="chip${key === selected ? " active" : ""}" style="--c:${t.color}" data-type="${key}"><span class="glyph">${t.glyph}</span>${t.label}</button>`
+      )
+      .join("");
+    container.querySelectorAll("[data-type]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        onPick(btn.dataset.type);
+        container.querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === btn));
+      });
+    });
+  }
+
+  function renderAdminList() {
+    const list = $("#adminList");
+    if (!list) return;
+    if (!state.points.length) {
+      list.innerHTML = '<li class="admin-empty">No threats yet. Pick a type above and tap the map.</li>';
+      return;
+    }
+    const sorted = [...state.points].sort((a, b) => {
+      if (!state.pos) return a.label.localeCompare(b.label);
+      return haversine(state.pos, a) - haversine(state.pos, b);
+    });
+    list.innerHTML = sorted
+      .map((p) => {
+        const t = TYPES[p.type];
+        const d = state.pos ? `${Math.round(haversine(state.pos, p))} m away` : `${p.lat.toFixed(4)}, ${p.lng.toFixed(4)}`;
+        return `<li class="admin-item" style="--c:${t.color}">
+          <span class="glyph">${t.glyph}</span>
+          <span class="info"><b>${esc(p.label)}</b><span>${t.label} · ${p.radius} m · ${d}</span></span>
+          <button class="mini" data-locate="${p.id}" title="Show on map">🎯</button>
+          <button class="mini" data-edit="${p.id}" title="Edit">✎</button>
+          <button class="mini del" data-del="${p.id}" title="Delete">🗑</button>
+        </li>`;
+      })
+      .join("");
+    list.querySelectorAll("[data-locate]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const p = state.points.find((x) => x.id === b.dataset.locate);
+        if (!p) return;
+        state.following = false;
+        map.flyTo([p.lat, p.lng], 17, { duration: 0.7 });
+      })
+    );
+    list.querySelectorAll("[data-edit]").forEach((b) =>
+      b.addEventListener("click", () => {
+        const p = state.points.find((x) => x.id === b.dataset.edit);
+        if (p) openThreatModal(p);
+      })
+    );
+    list.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", () => deletePoint(b.dataset.del)));
+  }
+
+  function renderAdminCount() {
+    $("#adminCount").textContent = String(state.points.length);
+  }
+
+  $("#btnPlace").addEventListener("click", () => {
+    state.placing = !state.placing;
+    updateAdminUI();
+    if (state.placing) toast("Tap anywhere on the map to drop the selected threat type.");
+  });
+
+  $("#btnHere").addEventListener("click", () => {
+    if (!state.pos) {
+      toast("No GPS fix yet — wait for the location dot.", true);
+      return;
+    }
+    openThreatModal(null, L.latLng(state.pos.lat, state.pos.lng));
+  });
+
+  /* -------------------------------------------------------- admin: CRUD flow */
+  function openThreatModal(point, latlng) {
+    state.editingId = point ? point.id : null;
+    state.pendingLatLng = latlng || (point ? L.latLng(point.lat, point.lng) : null);
+    state.modalType = point ? point.type : state.placeType;
+
+    $("#threatModalTitle").textContent = point ? "Edit threat" : "New threat";
+    const ll = state.pendingLatLng;
+    $("#threatCoords").textContent = ll ? `${ll.lat.toFixed(5)}, ${ll.lng.toFixed(5)}` : "";
+    $("#threatName").value = point ? point.label : "";
+    $("#threatRadius").value = point ? point.radius : TYPES[state.modalType].radius || RING_RADIUS;
+    $("#radiusValue").textContent = `${$("#threatRadius").value} m`;
+    renderTypeChips($("#modalTypeChips"), state.modalType, (t) => (state.modalType = t));
+    $("#threatModal").hidden = false;
+    setTimeout(() => $("#threatName").focus(), 60);
+  }
+
+  function closeThreatModal() {
+    $("#threatModal").hidden = true;
+    state.editingId = null;
+    state.pendingLatLng = null;
+  }
+
+  $("#threatCancel").addEventListener("click", closeThreatModal);
+  $("#threatRadius").addEventListener("input", (e) => ($("#radiusValue").textContent = `${e.target.value} m`));
+  $("#threatModal").addEventListener("click", (e) => {
+    if (e.target.id === "threatModal") closeThreatModal();
+  });
+
+  $("#threatForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const ll = state.pendingLatLng;
+    if (!ll) return;
+    const radius = clamp(Number($("#threatRadius").value) || RING_RADIUS, 30, 1000);
+    const label = $("#threatName").value.trim() || TYPES[state.modalType].label;
+    if (state.editingId) {
+      const p = state.points.find((x) => x.id === state.editingId);
+      if (p) Object.assign(p, { type: state.modalType, label, radius });
+      toast("Threat updated.");
+    } else {
+      state.points.push({
+        id: uid(),
+        type: state.modalType,
+        label,
+        lat: ll.lat,
+        lng: ll.lng,
+        radius,
+        created: Date.now(),
+      });
+      toast(`${label} added.`);
+    }
+    savePoints();
+    syncThreatLayers();
+    renderAdminList();
+    renderAdminCount();
+    evaluateThreats();
+    closeThreatModal();
+  });
+
+  function deletePoint(id) {
+    const p = state.points.find((x) => x.id === id);
+    if (!p) return;
+    if (!confirm(`Delete "${p.label}"?`)) return;
+    state.points = state.points.filter((x) => x.id !== id);
+    savePoints();
+    const layer = threatLayers.get(id);
+    if (layer) {
+      layer.marker.remove();
+      layer.circle.remove();
+      threatLayers.delete(id);
+    }
+    renderAdminList();
+    renderAdminCount();
+    evaluateThreats();
+    toast("Threat deleted.");
+  }
+
+  $("#btnClear").addEventListener("click", () => {
+    if (!state.points.length) return;
+    if (!confirm(`Delete all ${state.points.length} threats from this device?`)) return;
+    state.points = [];
+    savePoints();
+    for (const [, layer] of threatLayers) {
+      layer.marker.remove();
+      layer.circle.remove();
+    }
+    threatLayers.clear();
+    renderAdminList();
+    renderAdminCount();
+    evaluateThreats();
+    toast("All threats removed.");
+  });
+
+  $("#btnExport").addEventListener("click", () => {
+    const blob = new Blob([JSON.stringify({ app: "roadeye", version: 1, points: state.points }, null, 2)], {
+      type: "application/json",
+    });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `roadeye-threats-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+    toast(`Exported ${state.points.length} threats.`);
+  });
+
+  $("#btnImport").addEventListener("click", () => $("#importFile").click());
+  $("#importFile").addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const data = JSON.parse(await file.text());
+      const arr = Array.isArray(data) ? data : data.points;
+      if (!Array.isArray(arr)) throw new Error("no points");
+      const incoming = arr
+        .filter((p) => p && TYPES[p.type] && Number.isFinite(Number(p.lat)) && Number.isFinite(Number(p.lng)))
+        .map((p) => normalizePoint({ ...p, id: p.id || uid() }));
+      if (!incoming.length) throw new Error("empty");
+      const existing = new Set(state.points.map((p) => p.id));
+      for (const p of incoming) if (!existing.has(p.id)) state.points.push(p);
+      savePoints();
+      syncThreatLayers();
+      renderAdminList();
+      renderAdminCount();
+      evaluateThreats();
+      toast(`Imported ${incoming.length} threats.`);
+    } catch {
+      toast("That file is not a valid RoadEye export.", true);
+    } finally {
+      e.target.value = "";
+    }
+  });
+
+  $("#btnDemo").addEventListener("click", () => {
+    const base = state.pos || (() => {
+      const c = map.getCenter();
+      return { lat: c.lat, lng: c.lng };
+    })();
+    const h = state.heading || 0;
+    const mk = (type, dist, off, name) => {
+      const at = destination(base, dist, (h + off + 360) % 360);
+      return { id: uid(), type, label: name, lat: at.lat, lng: at.lng, radius: 150, created: Date.now() };
+    };
+    state.points.push(
+      mk("radar", 135, 0, "Test speed radar"),
+      mk("police", 95, 12, "Test police patrol"),
+      mk("hazard", 45, -10, "Test hazard")
+    );
+    savePoints();
+    syncThreatLayers();
+    renderAdminList();
+    renderAdminCount();
+    evaluateThreats();
+    state.following = true;
+    toast("Added 3 test threats ahead of you.");
+  });
+
+  /* ---------------------------------------------------------- settings / UI */
+  $("#btnSound").addEventListener("click", () => {
+    state.settings.sound = !state.settings.sound;
+    saveSettings();
+    updateAdminUI();
+    if (state.settings.sound) {
+      audio.init();
+      audio.play("radar", 0.8);
+      toast("Alert sounds on.");
+    } else toast("Alert sounds off.");
+  });
+
+  $("#btnFollow").addEventListener("click", () => {
+    state.following = !state.following;
+    $("#btnFollow").classList.toggle("active", state.following);
+    if (state.following && state.pos) map.flyTo([state.pos.lat, state.pos.lng], Math.max(map.getZoom(), 16), { duration: 0.6 });
+    else if (state.following) toast("Waiting for GPS…");
+    else toast("Map unlocked — drag freely. Tap 🎯 to follow again.");
+  });
+
+  $("#setSound").addEventListener("change", (e) => {
+    state.settings.sound = e.target.checked;
+    saveSettings();
+    $("#btnSound").classList.toggle("muted", !state.settings.sound);
+    if (state.settings.sound) {
+      audio.init();
+      audio.play("radar", 0.8);
+    }
+  });
+  $("#setVibrate").addEventListener("change", (e) => {
+    state.settings.vibrate = e.target.checked;
+    saveSettings();
+  });
+  $("#setAhead").addEventListener("change", (e) => {
+    state.settings.aheadOnly = e.target.checked;
+    saveSettings();
+    evaluateThreats();
+  });
+  $("#setWake").addEventListener("change", (e) => {
+    state.settings.wake = e.target.checked;
+    saveSettings();
+    if (e.target.checked) requestWake();
+    else releaseWake();
+  });
+
+  $("#btnTestSound").addEventListener("click", () => {
+    audio.init();
+    const t = state.primary?.point.type || state.placeType;
+    audio.play(t, 1);
+    toast(`Test sound: ${TYPES[t].label}`);
+  });
+
+  $("#btnChangePin").addEventListener("click", () => {
+    const next = prompt("New admin PIN (3–12 characters):", "");
+    if (next == null) return;
+    const v = next.trim();
+    if (v.length < 3 || v.length > 12) {
+      toast("PIN must be 3–12 characters.", true);
+      return;
+    }
+    state.pin = v;
+    localStorage.setItem(KEYS.pin, v);
+    $("#pinHint").textContent = v;
+    toast("Admin PIN changed.");
+  });
+
+  $("#radarCollapse").addEventListener("click", () => {
+    const card = $("#radarCard");
+    card.classList.toggle("collapsed");
+    $("#radarCollapse").textContent = card.classList.contains("collapsed") ? "▴" : "▾";
+    setTimeout(resizeRadar, 220);
+  });
+
+  $("#adminPanel").addEventListener("click", (e) => e.stopPropagation());
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      $("#pinModal").hidden = true;
+      $("#threatModal").hidden = true;
+    }
+  });
+
+  /* ------------------------------------------------------------- wake lock */
+  async function requestWake() {
+    if (!state.settings.wake || !("wakeLock" in navigator) || document.visibilityState !== "visible") return;
+    try {
+      state.wakeLock = await navigator.wakeLock.request("screen");
+    } catch {}
+  }
+  function releaseWake() {
+    try {
+      state.wakeLock?.release?.();
+    } catch {}
+    state.wakeLock = null;
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") requestWake();
+  });
+
+  /* ---------------------------------------------------------------- toasts */
+  function toast(msg, bad = false) {
+    const el = document.createElement("div");
+    el.className = "toast" + (bad ? " bad" : "");
+    el.textContent = msg;
+    $("#toasts").appendChild(el);
+    setTimeout(() => {
+      el.style.opacity = "0";
+      el.style.transition = "opacity .3s";
+      setTimeout(() => el.remove(), 320);
+    }, 3600);
+  }
+
+  /* ------------------------------------------------------------------- PWA */
+  if ("serviceWorker" in navigator && window.isSecureContext) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("./sw.js").catch(() => {});
+    });
+  }
+
+  window.addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault();
+    state.installEvent = e;
+    $("#btnInstall").hidden = false;
+  });
+  $("#btnInstall").addEventListener("click", async () => {
+    if (!state.installEvent) return;
+    state.installEvent.prompt();
+    await state.installEvent.userChoice.catch(() => {});
+    state.installEvent = null;
+    $("#btnInstall").hidden = true;
+  });
+  window.addEventListener("appinstalled", () => {
+    $("#btnInstall").hidden = true;
+    toast("RoadEye installed.");
+  });
+
+  /* ------------------------------------------------------------------- boot */
+  function boot() {
+    resizeRadar();
+    window.addEventListener("resize", resizeRadar);
+
+    $("#btnSound").classList.toggle("muted", !state.settings.sound);
+    $("#btnFollow").classList.toggle("active", state.following);
+    $("#pinHint").textContent = state.pin;
+    renderTypeChips($("#typeChips"), state.placeType, (t) => (state.placeType = t));
+
+    syncThreatLayers();
+    renderAdminList();
+    renderAdminCount();
+    updateAdminUI();
+    renderHud();
+
+    document.addEventListener(
+      "pointerdown",
+      () => {
+        audio.init();
+      },
+      { once: true }
+    );
+
+    if (state.points.length) {
+      const c = state.points[0];
+      map.setView([c.lat, c.lng], 14);
+    }
+
+    startGeo();
+    requestWake();
+
+    // Evaluate even when the GPS is momentarily quiet.
+    setInterval(() => {
+      if (state.pos) evaluateThreats();
+    }, 900);
+
+    setTimeout(() => toast("Tap the screen once to enable alert sounds."), 900);
+    if (state.points.length === 0) {
+      setTimeout(() => toast("Open ⚙ → PIN 1234 to add radars, police and hazards to the map."), 3200);
+    }
+
+    $("#pinHint").textContent = state.pin;
+  }
+
+  boot();
+})();
