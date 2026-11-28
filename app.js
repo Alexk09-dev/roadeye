@@ -1903,6 +1903,15 @@
 
   /* ------------------------------------------------------------------- PWA */
   if ("serviceWorker" in navigator && window.isSecureContext) {
+    // Reload once when an updated worker takes over. Without this an already
+    // open page can keep running yesterday's app.js next to today's HTML.
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    let reloadedForUpdate = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (!hadController || reloadedForUpdate) return;
+      reloadedForUpdate = true;
+      window.location.reload();
+    });
     window.addEventListener("load", () => {
       navigator.serviceWorker.register("./sw.js").catch(() => {});
     });

@@ -1,4 +1,4 @@
-const CACHE = "roadeye-v4";
+const CACHE = "roadeye-v5";
 const SHELL = [
   "./",
   "./index.html",
@@ -12,6 +12,11 @@ const SHELL = [
   "./icons/icon-192.png",
   "./icons/icon-512.png",
 ];
+
+// Code and config are fetched from the network first, so a fresh deploy is
+// never mixed with a stale cached app.js. Images and vendor files stay
+// cache-first for instant, offline-friendly loads.
+const NETWORK_FIRST = /\.(?:js|css|webmanifest)$/i;
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -32,6 +37,16 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+function fromNetwork(req) {
+  return fetch(req).then((res) => {
+    if (res.ok) {
+      const copy = res.clone();
+      caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
+    }
+    return res;
+  });
+}
+
 self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return;
@@ -46,35 +61,17 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Cloud config: network first, so pasting new keys takes effect on the next load.
-  if (url.pathname.endsWith("/config.js")) {
-    event.respondWith(
-      fetch(req)
-        .then((res) => {
-          if (res.ok) {
-            const copy = res.clone();
-            caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
-          }
-          return res;
-        })
-        .catch(() => caches.match(req))
-    );
-    return;
-  }
-
-  // Same-origin assets: cache first, then network and cache the response.
+  // Same-origin assets.
   if (url.origin === self.location.origin) {
+    if (NETWORK_FIRST.test(url.pathname)) {
+      event.respondWith(fromNetwork(req).catch(() => caches.match(req)));
+      return;
+    }
     event.respondWith(
       caches.match(req).then(
         (hit) =>
           hit ||
-          fetch(req).then((res) => {
-            if (res.ok) {
-              const copy = res.clone();
-              caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
-            }
-            return res;
-          })
+          fromNetwork(req).catch(() => Response.error())
       )
     );
   }
