@@ -1355,6 +1355,91 @@ input[type="range"] {
   }
 }
 
+/* ---------- account ---------- */
+.account-btn.signed-in {
+  border-color: rgba(63, 214, 140, 0.55);
+  color: var(--green);
+  background: rgba(63, 214, 140, 0.12);
+}
+.auth-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.auth-head h2 {
+  margin: 0;
+}
+.auth-who {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+  margin: 4px 0 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.04);
+}
+.auth-avatar {
+  width: 36px;
+  height: 36px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.05);
+  font-size: 17px;
+}
+.auth-who-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.auth-who-text b {
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.auth-who-text span {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+#authModal .row {
+  justify-content: stretch;
+}
+#authModal .row .btn {
+  flex: 1;
+}
+#authModal .row.wrap {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+#authModal .row.wrap .btn {
+  flex: none;
+}
+#authModal .auth-extra {
+  margin-top: 10px;
+}
+#authMsg {
+  color: var(--text);
+}
+#authMsg.bad {
+  color: #ff9d9d;
+}
+
+@media (max-width: 480px) {
+  .actions {
+    gap: 4px;
+  }
+  .icon-btn {
+    width: 34px;
+  }
+}
+
 /* ---------- responsive ---------- */
 @media (max-width: 860px) {
   :root {

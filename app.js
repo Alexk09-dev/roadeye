@@ -94,6 +94,123 @@
     try {
       localStorage.setItem(KEYS.settings, JSON.stringify(state.settings));
     } catch {}
+    if (cloud && cloud.signedIn) cloud.saveSettings(state.settings);
+  }
+
+  /* ------------------------------------------------------------------ cloud */
+  const cloud = window.RoadEyeCloud || null;
+  let cloudAppliedFor = null;
+  let cloudFirstPull = false;
+  let nonAdminWarned = false;
+
+  const cloudConfigured = () => Boolean(cloud && cloud.configured);
+
+  function setAuthMsg(text, bad) {
+    const el = $("#authMsg");
+    if (!el) return;
+    el.textContent = text || "";
+    el.hidden = !text;
+    el.classList.toggle("bad", Boolean(bad));
+  }
+
+  function renderAccountUI() {
+    const signedIn = Boolean(cloud && cloud.enabled && cloud.signedIn);
+    const configured = cloudConfigured();
+    $("#btnAccount").classList.toggle("signed-in", signedIn);
+    $("#btnAccount").title = signedIn ? `Signed in as ${cloud.email}` : "Account";
+    $("#authForm").hidden = signedIn || !configured;
+    $("#authIntro").hidden = signedIn || !configured;
+    $("#authSetup").hidden = configured;
+    $("#authAccount").hidden = !signedIn;
+    if (signedIn) {
+      $("#authEmailOut").textContent = cloud.email || "Signed in";
+      $("#authRole").textContent = cloud.isAdmin ? "Map owner · can add threats" : "Driver · shared map, read only";
+    }
+  }
+
+  function redrawThreats() {
+    for (const [, layer] of threatLayers) {
+      layer.marker.remove();
+      layer.circle.remove();
+    }
+    threatLayers.clear();
+    syncThreatLayers();
+    renderAdminList();
+    renderAdminCount();
+    evaluateThreats();
+  }
+
+  function applyRemoteThreats(list) {
+    const incoming = (list || [])
+      .filter((p) => p && TYPES[p.type] && Number.isFinite(Number(p.lat)) && Number.isFinite(Number(p.lng)))
+      .map(normalizePoint);
+    const first = cloudFirstPull;
+    cloudFirstPull = false;
+
+    if (first && cloud && cloud.isAdmin) {
+      // Merge what is already on this device so nothing is lost, then share the union.
+      const merged = new Map(incoming.map((p) => [p.id, p]));
+      let added = false;
+      for (const p of state.points) {
+        if (!merged.has(p.id)) {
+          merged.set(p.id, p);
+          added = true;
+        }
+      }
+      state.points = [...merged.values()];
+      savePoints();
+      redrawThreats();
+      if (added) {
+        toast("Uploading the threats saved on this device to the shared map.");
+        cloud.upsertMany(state.points);
+      }
+      return;
+    }
+
+    // A driver with device-only points keeps them while the shared map is empty.
+    if (first && !incoming.length && state.points.length) return;
+
+    state.points = incoming;
+    savePoints();
+    redrawThreats();
+  }
+
+  function applyRemoteSettings(row) {
+    if (!row) {
+      // First sign-in on this account: keep the settings already on this device.
+      if (cloud && cloud.signedIn) cloud.saveSettings(state.settings);
+      return;
+    }
+    state.settings = {
+      sound: row.sound !== false,
+      vibrate: row.vibrate !== false,
+      aheadOnly: row.ahead_only !== false,
+      wake: row.wake !== false,
+    };
+    saveSettings();
+    updateAdminUI();
+    $("#btnSound").classList.toggle("muted", !state.settings.sound);
+  }
+
+  // Only the map owner writes to the shared map; the RLS policies enforce it too.
+  function cloudPush() {
+    if (!cloud || !cloud.signedIn) return;
+    if (!cloud.isAdmin) {
+      if (!nonAdminWarned) {
+        nonAdminWarned = true;
+        toast("Saved on this device only — the shared map can be changed by its owner.", true);
+      }
+      return;
+    }
+    cloud.upsertMany(state.points);
+  }
+
+  function cloudRemove(id) {
+    if (cloud && cloud.signedIn && cloud.isAdmin) cloud.remove(id);
+  }
+
+  function cloudClear() {
+    if (cloud && cloud.signedIn && cloud.isAdmin) cloud.clearAll();
   }
 
   const uid = () => (crypto.randomUUID ? crypto.randomUUID() : "p" + Math.random().toString(36).slice(2) + Date.now());
@@ -880,6 +997,7 @@
       toast(`${label} added.`);
     }
     savePoints();
+    cloudPush();
     syncThreatLayers();
     renderAdminList();
     renderAdminCount();
@@ -893,6 +1011,7 @@
     if (!confirm(`Delete "${p.label}"?`)) return;
     state.points = state.points.filter((x) => x.id !== id);
     savePoints();
+    cloudRemove(id);
     const layer = threatLayers.get(id);
     if (layer) {
       layer.marker.remove();
@@ -910,6 +1029,7 @@
     if (!confirm(`Delete all ${state.points.length} threats from this device?`)) return;
     state.points = [];
     savePoints();
+    cloudClear();
     for (const [, layer] of threatLayers) {
       layer.marker.remove();
       layer.circle.remove();
@@ -948,6 +1068,7 @@
       const existing = new Set(state.points.map((p) => p.id));
       for (const p of incoming) if (!existing.has(p.id)) state.points.push(p);
       savePoints();
+      cloudPush();
       syncThreatLayers();
       renderAdminList();
       renderAdminCount();
@@ -976,6 +1097,7 @@
       mk("hazard", 45, -10, "Test hazard")
     );
     savePoints();
+    cloudPush();
     syncThreatLayers();
     renderAdminList();
     renderAdminCount();
@@ -1588,6 +1710,142 @@
 
   syncPanelMetrics();
 
+  /* -------------------------------------------------------------- accounts */
+  const authButtons = ["authSignIn", "authSignUp", "authMagic", "authReset"].map((id) => $("#" + id));
+
+  function authBusy(busy) {
+    for (const b of authButtons) b.disabled = busy;
+  }
+
+  function authFailed(err) {
+    setAuthMsg(err?.message || "Something went wrong. Try again.", true);
+  }
+
+  function authReady() {
+    if (!cloud) {
+      setAuthMsg("Cloud sync is not available right now.", true);
+      return false;
+    }
+    if (!cloud.enabled) cloud.init();
+    if (!cloud.enabled) {
+      setAuthMsg("Cloud sync needs config.js keys and a network connection.", true);
+      return false;
+    }
+    return true;
+  }
+
+  function authCredentials() {
+    const email = $("#authEmail").value.trim();
+    if (!email) {
+      setAuthMsg("Enter your email address first.", true);
+      $("#authEmail").focus();
+      return null;
+    }
+    return { email, password: $("#authPassword").value };
+  }
+
+  $("#btnAccount").addEventListener("click", () => {
+    $("#authModal").hidden = false;
+    setAuthMsg("");
+    renderAccountUI();
+    if (cloud && cloud.configured && !cloud.enabled) cloud.init();
+    setTimeout(() => {
+      if (!cloud || !cloud.signedIn) $("#authEmail").focus();
+    }, 80);
+  });
+
+  $("#authClose").addEventListener("click", () => ($("#authModal").hidden = true));
+  $("#authModal").addEventListener("click", (e) => {
+    if (e.target.id === "authModal") $("#authModal").hidden = true;
+  });
+
+  $("#authForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!authReady()) return;
+    const f = authCredentials();
+    if (!f) return;
+    if (f.password.length < 6) return setAuthMsg("Password must be at least 6 characters.", true);
+    authBusy(true);
+    setAuthMsg("");
+    try {
+      await cloud.signIn(f.email, f.password);
+      $("#authPassword").value = "";
+      toast("Signed in — loading the shared map.");
+    } catch (err) {
+      authFailed(err);
+    } finally {
+      authBusy(false);
+    }
+  });
+
+  $("#authSignUp").addEventListener("click", async () => {
+    if (!authReady()) return;
+    const f = authCredentials();
+    if (!f) return;
+    if (f.password.length < 6) return setAuthMsg("Password must be at least 6 characters.", true);
+    authBusy(true);
+    setAuthMsg("");
+    try {
+      const pending = await cloud.signUp(f.email, f.password);
+      if (pending) setAuthMsg("Account created — tap the confirmation link in your inbox, then sign in.");
+      else toast("Account created. You are signed in.");
+    } catch (err) {
+      authFailed(err);
+    } finally {
+      authBusy(false);
+    }
+  });
+
+  $("#authMagic").addEventListener("click", async () => {
+    if (!authReady()) return;
+    const email = $("#authEmail").value.trim();
+    if (!email) return setAuthMsg("Type your email first, then tap again.", true);
+    authBusy(true);
+    setAuthMsg("");
+    try {
+      await cloud.sendMagicLink(email);
+      setAuthMsg("Sign-in link sent. Open it on this device to finish.");
+    } catch (err) {
+      authFailed(err);
+    } finally {
+      authBusy(false);
+    }
+  });
+
+  $("#authReset").addEventListener("click", async () => {
+    if (!authReady()) return;
+    const email = $("#authEmail").value.trim();
+    if (!email) return setAuthMsg("Type your email first, then tap again.", true);
+    authBusy(true);
+    setAuthMsg("");
+    try {
+      await cloud.sendPasswordReset(email);
+      setAuthMsg("Password reset link sent — check your inbox.");
+    } catch (err) {
+      authFailed(err);
+    } finally {
+      authBusy(false);
+    }
+  });
+
+  $("#authRefresh").addEventListener("click", async () => {
+    if (!cloud || !cloud.signedIn) return;
+    setAuthMsg("Reloading the shared map…");
+    cloudFirstPull = false;
+    await cloud.pull();
+    setAuthMsg("");
+    toast("Shared map reloaded.");
+  });
+
+  $("#authOut").addEventListener("click", async () => {
+    if (!cloud) return;
+    await cloud.signOut();
+    cloudAppliedFor = null;
+    $("#authPassword").value = "";
+    renderAccountUI();
+    toast("Signed out. The threats on this device are kept.");
+  });
+
   /* ----------------------------------------------------------------- intro */
   const introEl = $("#intro");
   let geoStarted = false;
@@ -1676,6 +1934,30 @@
     $("#btnFollow").classList.toggle("active", state.following);
     $("#pinHint").textContent = state.pin;
     renderTypeChips($("#typeChips"), state.placeType, (t) => (state.placeType = t));
+
+    if (cloud) {
+      cloud.on("auth", () => {
+        renderAccountUI();
+        if (!cloud.signedIn) {
+          cloudAppliedFor = null;
+          return;
+        }
+        const id = cloud.user?.id || "";
+        if (id && id !== cloudAppliedFor) {
+          cloudAppliedFor = id;
+          cloudFirstPull = true;
+          cloud.pull();
+        }
+      });
+      cloud.on("threats", applyRemoteThreats);
+      cloud.on("settings", applyRemoteSettings);
+      cloud.on("error", (msg) => {
+        setAuthMsg(msg, true);
+        toast(msg, true);
+      });
+      cloud.init();
+    }
+    renderAccountUI();
 
     syncThreatLayers();
     renderAdminList();

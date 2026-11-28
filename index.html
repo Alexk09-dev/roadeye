@@ -71,7 +71,8 @@
 
         <button id="introStart" class="btn primary big">Start driving →</button>
         <p class="intro-foot">
-          Needs location permission. Threat points are stored only on this device.
+          Needs location permission. Sign in to share one map between phones; without an account
+          everything stays on this device.
         </p>
       </div>
     </section>
@@ -112,6 +113,7 @@
         </button>
         <button id="btnFollow" class="icon-btn" title="Follow my position" aria-label="Follow my position">🎯</button>
         <button id="btnAdmin" class="icon-btn admin-btn" title="Admin panel" aria-label="Open admin panel">⚙</button>
+        <button id="btnAccount" class="icon-btn account-btn" title="Account" aria-label="Account and cloud sync">👤</button>
       </div>
     </header>
 
@@ -201,7 +203,7 @@
             <button id="btnDemo" class="btn small">Test points</button>
             <button id="btnClear" class="btn small danger">Clear all</button>
           </div>
-          <p class="hint tiny">Threats are stored on this device only. Export the JSON and import it on another phone to share the same set.</p>
+          <p class="hint tiny">Threats are saved on this device, and to the shared map for every signed-in driver when you connect an account. Export/Import still works without one.</p>
         </div>
 
         <div class="section">
@@ -254,9 +256,67 @@
       </form>
     </div>
 
+    <!-- Account / cloud sync -->
+    <div id="authModal" class="modal" hidden>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-label="RoadEye account">
+        <div class="auth-head">
+          <h2>Account</h2>
+          <button id="authClose" class="ghost-btn" aria-label="Close account panel">✕</button>
+        </div>
+
+        <p class="hint" id="authIntro">
+          Sign in to get the shared threat map on every device and keep your alert settings.
+          Without an account everything stays on this device.
+        </p>
+
+        <p class="hint" id="authSetup" hidden>
+          Cloud sync is not set up yet. Add your Supabase project URL and anon key to
+          <b>config.js</b> &mdash; the five-minute setup is in <b>README.md</b>.
+        </p>
+
+        <form id="authForm" hidden>
+          <label class="field">
+            <span>Email</span>
+            <input id="authEmail" class="input" type="email" autocomplete="email" placeholder="you@example.com" />
+          </label>
+          <label class="field">
+            <span>Password</span>
+            <input id="authPassword" class="input" type="password" autocomplete="current-password" placeholder="At least 6 characters" />
+          </label>
+          <div class="row">
+            <button type="submit" id="authSignIn" class="btn primary">Sign in</button>
+            <button type="button" id="authSignUp" class="btn">Create account</button>
+          </div>
+          <div class="row wrap auth-extra">
+            <button type="button" id="authMagic" class="btn small">Email me a sign-in link</button>
+            <button type="button" id="authReset" class="btn small">Forgot password</button>
+          </div>
+        </form>
+
+        <p id="authMsg" class="hint tiny" hidden></p>
+
+        <div id="authAccount" hidden>
+          <div class="auth-who">
+            <span class="auth-avatar" aria-hidden="true">👤</span>
+            <span class="auth-who-text">
+              <b id="authEmailOut"></b>
+              <span id="authRole"></span>
+            </span>
+          </div>
+          <div class="row wrap auth-extra">
+            <button type="button" id="authRefresh" class="btn small">Reload shared map</button>
+            <button type="button" id="authOut" class="btn small danger">Sign out</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <noscript>This app needs JavaScript and GPS access.</noscript>
 
     <script src="./vendor/leaflet/leaflet.js"></script>
+    <script src="./config.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js" crossorigin="anonymous"></script>
+    <script src="./cloud.js"></script>
     <script src="./app.js"></script>
   </body>
 </html>
